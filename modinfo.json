@@ -2,7 +2,7 @@
   "name": "pipup",
   "title": "PiPup — уведомления на Android",
   "module_name": "pipup_admin",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "category": "system",
   "author": "artt652",
   "support": "https://github.com/artt652/majordomo-pipup-addon/issues",
