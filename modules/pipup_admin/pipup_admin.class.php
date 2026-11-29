@@ -16,7 +16,7 @@ require_once(dirname(__FILE__) . '/../pipup/pipup.lib.php');
 
 class pipup_admin extends module
 {
-    const VERSION = '1.1.0';
+    const VERSION = '1.2.0';
 
     /** Название в меню: словари модуля загружаются позже конструктора. */
     static function localizedTitle()
@@ -109,6 +109,16 @@ class pipup_admin extends module
             'PIPUP_ADMIN_MEDIA_FULL_BLEED', 'PIPUP_ADMIN_BUTTONS_INLINE',
             'PIPUP_ADMIN_TRANSPARENT', 'PIPUP_ADMIN_POSTER_MODE',
             'PIPUP_ADMIN_SOFTWARE_DECODER', 'PIPUP_ADMIN_BUFFER_MS', 'PIPUP_ADMIN_NOT_SET',
+            'PIPUP_ADMIN_TAB_SETTINGS', 'PIPUP_ADMIN_TAB_DEVICES', 'PIPUP_ADMIN_TAB_INSTRUCTIONS',
+            'PIPUP_ADMIN_SCAN_TITLE', 'PIPUP_ADMIN_SCAN_HINT', 'PIPUP_ADMIN_SCAN_SUBNET',
+            'PIPUP_ADMIN_SCAN_PORT', 'PIPUP_ADMIN_SCAN_TIMEOUT', 'PIPUP_ADMIN_SCAN_MAX',
+            'PIPUP_ADMIN_SCAN_BUTTON', 'PIPUP_ADMIN_SCAN_EMPTY', 'PIPUP_ADMIN_SCAN_FOUND',
+            'PIPUP_ADMIN_ADD', 'PIPUP_ADMIN_ADD_OK', 'PIPUP_ADMIN_ADD_DUPLICATE',
+            'PIPUP_ADMIN_ADD_FAIL', 'PIPUP_ADMIN_DEVICES_HINT',
+            'PIPUP_ADMIN_INSTRUCTION_TITLE', 'PIPUP_ADMIN_INSTRUCTION_1',
+            'PIPUP_ADMIN_INSTRUCTION_2', 'PIPUP_ADMIN_INSTRUCTION_3',
+            'PIPUP_ADMIN_INSTRUCTION_4', 'PIPUP_ADMIN_INSTRUCTION_5',
+            'PIPUP_ADMIN_INSTRUCTION_6',
         );
     }
 
@@ -245,6 +255,17 @@ class pipup_admin extends module
                 $cfg['BUTTONS'] = json_encode(array_values($decoded), JSON_UNESCAPED_UNICODE);
             }
         }
+
+        // Сканирование локальной сети.
+        $subnet = trim((string)$cfg['SCAN_SUBNET']);
+        if ($subnet !== '' && !preg_match('/^\d{1,3}(?:\.\d{1,3}){2}(?:\.0\/\d{1,2})?$/', $subnet)) {
+            $errors[] = 'SCAN_SUBNET: use 192.168.1 or 192.168.1.0/24';
+            $subnet = pipup_scan_hint();
+        }
+        $cfg['SCAN_SUBNET'] = $subnet;
+        $cfg['SCAN_PORT'] = max(1, min(65535, (int)$cfg['SCAN_PORT']));
+        $cfg['SCAN_TIMEOUT_MS'] = max(50, min(2000, (int)$cfg['SCAN_TIMEOUT_MS']));
+        $cfg['SCAN_MAX_HOSTS'] = max(1, min(254, (int)$cfg['SCAN_MAX_HOSTS']));
         return array($cfg, $errors);
     }
 
@@ -259,6 +280,35 @@ class pipup_admin extends module
             $mode = (string)$_POST['mode'];
         } elseif (isset($_GET['mode'])) {
             $mode = (string)$_GET['mode'];
+        }
+
+        $scanResults = array('error' => '', 'base' => '', 'hosts' => array());
+        if ($mode === 'scan') {
+            $subnet = isset($_POST['scan_subnet']) ? trim((string)$_POST['scan_subnet']) : (string)$cfg['SCAN_SUBNET'];
+            $port = isset($_POST['scan_port']) ? (int)$_POST['scan_port'] : (int)$cfg['SCAN_PORT'];
+            $timeout = isset($_POST['scan_timeout']) ? (int)$_POST['scan_timeout'] : (int)$cfg['SCAN_TIMEOUT_MS'];
+            $max = isset($_POST['scan_max']) ? (int)$_POST['scan_max'] : (int)$cfg['SCAN_MAX_HOSTS'];
+            $scanResults = pipup_scan_network($subnet, $port, $timeout, $max);
+            if ($subnet !== '' && $subnet !== (string)$cfg['SCAN_SUBNET']) {
+                $cfg['SCAN_SUBNET'] = $subnet;
+                $this->config = $cfg;
+                $this->saveConfig();
+            }
+            if ($scanResults['error'] !== '') {
+                $error = 'Scan: ' . $scanResults['error'];
+            } else {
+                $message = sprintf(pipup_t('PIPUP_ADMIN_SCAN_FOUND', 'Found: %d'), count($scanResults['hosts']));
+            }
+        } elseif ($mode === 'add_device') {
+            $ip = isset($_POST['ip']) ? trim((string)$_POST['ip']) : '';
+            $port = isset($_POST['port']) ? (int)$_POST['port'] : (int)$cfg['SCAN_PORT'];
+            $res = pipup_add_scanned_device($ip, $port);
+            if ($res['ok']) {
+                $key = !empty($res['duplicate']) ? 'PIPUP_ADMIN_ADD_DUPLICATE' : 'PIPUP_ADMIN_ADD_OK';
+                $message = sprintf(pipup_t($key, 'Device: %s'), $res['terminal'] . ' / ' . $res['object']);
+            } else {
+                $error = sprintf(pipup_t('PIPUP_ADMIN_ADD_FAIL', 'Failed: %s'), $res['message']);
+            }
         }
 
         if ($mode === 'update' && isset($_POST['cfg']) && is_array($_POST['cfg'])) {
@@ -302,6 +352,28 @@ class pipup_admin extends module
         $out['FALLBACK_ON'] = !empty($cfg['FALLBACK_400']) ? 1 : 0;
         $out['DEBUG_ON'] = !empty($cfg['LOG_DEBUG']) ? 1 : 0;
         $out['VERSION'] = self::VERSION;
+        $out['SCAN_RESULTS'] = $scanResults;
+        $out['SCAN_HOSTS'] = $scanResults['hosts'];
+        $out['SCAN_EMPTY'] = empty($scanResults['hosts']) ? 1 : 0;
+        $out['SCAN_HINT'] = pipup_scan_hint();
+        $out['TERMINAL_OPTIONS'] = pipup_terminal_options();
+        $out['DEVICE_OBJECT_OPTIONS'] = pipup_object_options();
+        foreach (array('TERMINAL_OPTIONS' => 'TERMINAL', 'DEVICE_OBJECT_OPTIONS' => 'DEVICE_OBJECT') as $listKey => $cfgKey) {
+            $found = false;
+            foreach ($out[$listKey] as $option) {
+                if ((string)$option['VALUE'] === (string)$cfg[$cfgKey]) {
+                    $found = true;
+                    break;
+                }
+            }
+            if (!$found && (string)$cfg[$cfgKey] !== '') {
+                array_unshift($out[$listKey], array('VALUE' => $cfg[$cfgKey], 'TITLE' => $cfg[$cfgKey]));
+            }
+            foreach ($out[$listKey] as &$option) {
+                $option['SELECTED'] = (string)$option['VALUE'] === (string)$cfg[$cfgKey] ? 1 : 0;
+            }
+            unset($option);
+        }
         $out['LANG_NOW'] = pipup_lang();
         $out['TTS_NOW'] = pipup_tts_language();
         $selected = function ($key, $value) use ($cfg) {

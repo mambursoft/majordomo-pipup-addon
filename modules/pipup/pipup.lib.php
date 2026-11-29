@@ -86,6 +86,11 @@ if (!defined('PIPUP_LIB_LOADED')) {
             'POSTER_MODE'         => '',
             'SOFTWARE_DECODER'    => '',
             'BUFFER_MS'           => 0,
+            // Сканирование локальной сети для поиска PiPup.
+            'SCAN_SUBNET'         => '',
+            'SCAN_PORT'           => 7979,
+            'SCAN_TIMEOUT_MS'     => 200,
+            'SCAN_MAX_HOSTS'      => 254,
         );
     }
 
@@ -607,16 +612,21 @@ if (!defined('PIPUP_LIB_LOADED')) {
 
     /**
      * Создать (или обновить) «Простое устройство» PiPup и объект SPipupNotifier.
-     * Возвращает array(ok, object, device_id, message).
+     * $objectName позволяет создать устройство для найденного в сети терминала,
+     * не перезаписывая основное устройство из настроек.
+     * Возвращает array(ok, object, device_id, message, duplicate).
      */
-    function pipup_provision_simple_device($terminalName = '')
+    function pipup_provision_simple_device($terminalName = '', $objectName = '')
     {
-        $out = array('ok' => false, 'object' => '', 'device_id' => 0, 'message' => '');
+        $out = array('ok' => false, 'object' => '', 'device_id' => 0, 'message' => '', 'duplicate' => 0);
         if (!function_exists('SQLInsert') || !function_exists('addClass') || !function_exists('addClassObject')) {
             $out['message'] = 'MajorDoMo core functions are not available';
             return $out;
         }
-        $object = trim((string)pipup_cfg('DEVICE_OBJECT', 'PipupNotifier'));
+        $object = trim((string)$objectName);
+        if ($object === '') {
+            $object = trim((string)pipup_cfg('DEVICE_OBJECT', 'PipupNotifier'));
+        }
         if ($object === '' || !preg_match('/^[A-Za-z][A-Za-z0-9_]*$/', $object)) {
             $out['message'] = 'Invalid DEVICE_OBJECT name';
             return $out;
@@ -692,6 +702,7 @@ if (!defined('PIPUP_LIB_LOADED')) {
             'ALT_TITLES' => pipup_t('PIPUP_DEVICE_ALT_TITLES', 'pipup, notification screen'),
         );
         if (is_array($existing) && !empty($existing['ID'])) {
+            $out['duplicate'] = 1;
             $rec['ID'] = $existing['ID'];
             SQLUpdate('devices', $rec);
             $deviceId = $existing['ID'];
@@ -703,6 +714,178 @@ if (!defined('PIPUP_LIB_LOADED')) {
         $out['object'] = $object;
         $out['device_id'] = $deviceId;
         $out['message'] = $out['ok'] ? 'OK' : 'Cannot create simple device';
+        return $out;
+    }
+
+    // ------------------------------------------------------- network scan
+
+    /** Локальная сеть по адресу сервера — подсказка для поля сканирования. */
+    function pipup_scan_hint()
+    {
+        $server = isset($_SERVER['SERVER_ADDR']) ? (string)$_SERVER['SERVER_ADDR'] : '';
+        if ($server !== '' && filter_var($server, FILTER_VALIDATE_IP) && pipup_private_ip($server)) {
+            $parts = explode('.', $server);
+            return $parts[0] . '.' . $parts[1] . '.' . $parts[2];
+        }
+        return '192.168.1';
+    }
+
+    /** Только частные сети: сканер не должен обращаться к внешним адресам. */
+    function pipup_private_ip($ip)
+    {
+        $long = ip2long((string)$ip);
+        if ($long === false) {
+            return false;
+        }
+        $long = (int)$long;
+        if ($long < 0) {
+            return false;
+        }
+        return ($long >= 0x0A000000 && $long <= 0x0AFFFFFF)
+            || ($long >= 0xAC100000 && $long <= 0xAC1FFFFF)
+            || ($long >= 0xC0A80000 && $long <= 0xC0A8FFFF)
+            || ($long >= 0x7F000000 && $long <= 0x7FFFFFFF);
+    }
+
+    /**
+     * Быстрое сканирование /24: TCP-подключение к порту PiPup и запрос /state.
+     * Возвращает array(error, base, hosts). Ограничение Number хостов задаётся
+     * настройкой, чтобы неブロックировать интерфейс на больших сетях.
+     */
+    function pipup_scan_network($subnet = '', $port = 7979, $timeoutMs = 200, $maxHosts = 254)
+    {
+        $out = array('error' => '', 'base' => '', 'hosts' => array());
+        $port = max(1, min(65535, (int)$port));
+        $timeoutMs = max(50, min(2000, (int)$timeoutMs));
+        $maxHosts = max(1, min(254, (int)$maxHosts));
+        $base = trim((string)$subnet);
+        if ($base === '') {
+            $base = pipup_scan_hint();
+        }
+        $base = rtrim($base, '.');
+        if (preg_match('/^(\d{1,3}\.\d{1,3}\.\d{1,3})\.0\/\d{1,2}$/', $base, $m)) {
+            $base = $m[1];
+        }
+        if (!preg_match('/^\d{1,3}\.\d{1,3}\.\d{1,3}$/', $base)) {
+            $out['error'] = 'invalid_subnet';
+            return $out;
+        }
+        if (!pipup_private_ip($base . '.1')) {
+            $out['error'] = 'subnet_must_be_private';
+            return $out;
+        }
+        $out['base'] = $base . '.';
+        $timeout = $timeoutMs / 1000;
+        for ($host = 1; $host <= $maxHosts; $host++) {
+            $ip = $base . '.' . $host;
+            $sock = @fsockopen($ip, $port, $errno, $errstr, $timeout);
+            if (!$sock) {
+                continue;
+            }
+            stream_set_timeout($sock, 0, $timeoutMs * 1000);
+            @fwrite($sock, "GET /state HTTP/1.0\r\nHost: " . $ip . "\r\nConnection: close\r\n\r\n");
+            $head = @fgets($sock);
+            @fclose($sock);
+            $isPipup = ($head !== false && stripos($head, ' 200 ') !== false) ? 1 : 0;
+            $out['hosts'][] = array(
+                'IP' => $ip,
+                'PORT' => $port,
+                'PIPUP' => $isPipup,
+                'TITLE' => $isPipup ? 'PiPup' : 'open port',
+            );
+        }
+        return $out;
+    }
+
+    /** Имя терминала для найденного адреса. */
+    function pipup_terminal_slug($ip)
+    {
+        return 'pipup_' . str_replace(array('.', ':'), '_', (string)$ip);
+    }
+
+    /**
+     * Добавить найденный адрес в терминалы и создать простое устройство.
+     * Повторный вызов не создаёт дубликаты: терминал ищется по NAME/HOST,
+     * устройство — по LINKED_OBJECT.
+     */
+    function pipup_add_scanned_device($ip, $port = 7979)
+    {
+        $out = array('ok' => false, 'message' => '', 'terminal' => '', 'object' => '', 'duplicate' => 0);
+        $ip = trim((string)$ip);
+        if (!filter_var($ip, FILTER_VALIDATE_IP) || !pipup_private_ip($ip)) {
+            $out['message'] = 'invalid_or_external_ip';
+            return $out;
+        }
+        $port = max(1, min(65535, (int)$port));
+        $term = pipup_terminal_slug($ip);
+        $existing = function_exists('SQLSelectOne')
+            ? SQLSelectOne("SELECT ID, NAME FROM terminals WHERE NAME='" . pipup_sql($term) . "' OR HOST='" . pipup_sql($ip) . "' ORDER BY ID LIMIT 1")
+            : null;
+        if (is_array($existing) && !empty($existing['ID'])) {
+            $out['duplicate'] = 1;
+            $out['terminal'] = $existing['NAME'];
+            $out['message'] = 'terminal already exists';
+        } else {
+            SQLInsert('terminals', array(
+                'NAME' => $term,
+                'TITLE' => 'PiPup ' . $ip,
+                'HOST' => $ip,
+                'CANPLAY' => 1,
+                'CANTTS' => 1,
+                'PLAYER_TYPE' => 'pipup',
+                'PLAYER_PORT' => (string)$port,
+                'TTS_TYPE' => 'pipup',
+            ));
+            $out['terminal'] = $term;
+            $out['message'] = 'terminal added';
+        }
+        $object = 'PipupNotifier_' . str_replace('.', '_', $ip);
+        $res = pipup_provision_simple_device($term, $object);
+        $out['object'] = $res['object'];
+        if (!empty($res['duplicate'])) {
+            $out['duplicate'] = 1;
+        }
+        if ($res['ok']) {
+            $out['ok'] = true;
+        } else {
+            $out['message'] .= '; device: ' . $res['message'];
+        }
+        return $out;
+    }
+
+    /** Список терминалов для выпадающего списка в настройках. */
+    function pipup_terminal_options()
+    {
+        $out = array(array('VALUE' => '', 'TITLE' => '-'));
+        if (!function_exists('SQLSelect')) {
+            return $out;
+        }
+        $rows = SQLSelect('SELECT NAME, TITLE, HOST FROM terminals ORDER BY TITLE, NAME');
+        foreach ((array)$rows as $row) {
+            $title = trim((string)$row['TITLE']) !== '' ? $row['TITLE'] : $row['NAME'];
+            if (trim((string)$row['HOST']) !== '') {
+                $title .= ' (' . $row['HOST'] . ')';
+            }
+            $out[] = array('VALUE' => $row['NAME'], 'TITLE' => $title);
+        }
+        return $out;
+    }
+
+    /** Список объектов MajorDoMo для выпадающего списка в настройках. */
+    function pipup_object_options()
+    {
+        $out = array(array('VALUE' => '', 'TITLE' => '-'));
+        if (!function_exists('SQLSelect')) {
+            return $out;
+        }
+        $rows = SQLSelect('SELECT TITLE FROM objects ORDER BY TITLE');
+        foreach ((array)$rows as $row) {
+            $title = (string)$row['TITLE'];
+            if ($title === '') {
+                continue;
+            }
+            $out[] = array('VALUE' => $title, 'TITLE' => $title);
+        }
         return $out;
     }
 
